@@ -321,6 +321,58 @@
               return { ...prev, [selectedYear]: { ...(prev[selectedYear] || {}), C: nextArr } };
             });
           };
+
+          // Multi-año: Eventos personales / días importantes (bodas, comuniones, viajes...)
+          const [eventsByYear, setEventsByYear] = useState(() => {
+            const saved = loadVal('pln_events_by_year_v1', null);
+            return (saved && typeof saved === 'object') ? saved : {};
+          });
+          useEffect(() => localStorage.setItem('pln_events_by_year_v1', JSON.stringify(eventsByYear)), [eventsByYear]);
+
+          const personalEvents = useMemo(() => eventsByYear[selectedYear] || {}, [eventsByYear, selectedYear]);
+          const [eventModal, setEventModal] = useState(null);
+
+          const savePersonalEvent = (yr, m, d, data, origYear = null, origKey = null) => {
+            const key = `${m}-${d}`;
+            setEventsByYear(prev => {
+              const next = { ...prev };
+              if (origYear && origKey && (origYear !== yr || origKey !== key)) {
+                const oldMap = { ...(next[origYear] || {}) };
+                delete oldMap[origKey];
+                next[origYear] = oldMap;
+              }
+              const yearMap = { ...(next[yr] || {}) };
+              yearMap[key] = data;
+              next[yr] = yearMap;
+              return next;
+            });
+          };
+
+          const deletePersonalEvent = (yr, key) => {
+            setEventsByYear(prev => {
+              const next = { ...prev };
+              if (!next[yr]) return prev;
+              const yearMap = { ...next[yr] };
+              delete yearMap[key];
+              next[yr] = yearMap;
+              return next;
+            });
+          };
+
+          const openEventModalForDate = (m, d, yr = selectedYear) => {
+            const key = `${m}-${d}`;
+            const existing = (eventsByYear[yr] || {})[key];
+            setEventModal({
+              year: yr,
+              month: m,
+              day: d,
+              name: existing?.name || '',
+              icon: existing?.icon || '🎉',
+              priority: existing ? existing.priority !== false : true,
+              origYear: existing ? yr : null,
+              origKey: existing ? key : null
+            });
+          };
   
           const [showConfig,      setShowConfig]    = useState(false);
           const [clickMode,       setClickMode]     = useState('pedir'); // pedir | plan_a | plan_b | plan_c | vacaciones | agotar | no_lectivo | convivencia | editar_lib | sync_enero
@@ -424,6 +476,7 @@
             if (decoded.pc)  setPlanC(new Set(decoded.pc));
             if (decoded.ex)  setExhaustedDays(new Set(decoded.ex));
             if (decoded.nt)  setNotes(decoded.nt || {});
+            if (decoded.evb) setEventsByYear(decoded.evb || {});
             return true;
           };
 
@@ -1317,7 +1370,40 @@
     return count;
   })();
 
-  // ── Smart suggestion (Prioridades Reales del Maquinista: 1º Convivencia V+S+D, 2º Fines de semana Verano, 3º Puentes L-V Verano, 4º No Lectivos, 5º Puentes Personales) ──
+  // ── Eventos Personales ordenados para el año seleccionado ──
+  const sortedPersonalEvents = useMemo(() => {
+    const shortDow = ['Lun','Mar','Mié','Jue','Vie','Sáb','Dom'];
+    const shortM = ['Ene','Feb','Mar','Abr','May','Jun','Jul','Ago','Sep','Oct','Nov','Dic'];
+    return Object.entries(personalEvents).map(([key, ev]) => {
+      const [m, d] = key.split('-').map(Number);
+      const mObj = dynamicMonths.find(x => x.id === m);
+      const dowIdx = mObj ? (mObj.startDay + d - 1) % 7 : 0;
+      const isWE = dowIdx >= 5;
+      const isOff = baseOffDays.has(key);
+      const isVac = vacationDays.has(key);
+      const isReq = requestedDays.has(key);
+      const isPlan = planA.has(key) || planB.has(key) || planC.has(key);
+      const isExh = exhaustedDays.has(key);
+      const quota = getRemainingQuota(m, d, isWE);
+      let status = 'TRAB';
+      if (isVac) status = 'VAC';
+      else if (isOff) status = 'LIB';
+      else if (isReq) status = 'PEDIDO';
+      else if (isPlan) status = 'PLAN';
+      else if (isExh) status = 'AGOTADO';
+      return {
+        key, m, d, isWE, quota, status,
+        dowLabel: shortDow[dowIdx],
+        dateLabel: `${shortDow[dowIdx]} ${String(d).padStart(2,'0')} ${shortM[m-1]}`,
+        canQuickRequest: status === 'TRAB' && m !== 1 && quota > 0,
+        name: ev?.name || 'Evento',
+        icon: ev?.icon || '🎉',
+        priority: ev?.priority !== false
+      };
+    }).sort((a, b) => a.m !== b.m ? a.m - b.m : a.d - b.d);
+  }, [personalEvents, dynamicMonths, baseOffDays, vacationDays, requestedDays, planA, planB, planC, exhaustedDays, currentTurn, shiftPhase, optPositions]);
+
+  // ── Smart suggestion (Prioridades Reales del Maquinista: 0º Eventos Personales, 1º Convivencia V+S+D, 2º Fines de semana Verano, 3º Puentes L-V Verano, 4º No Lectivos, 5º Puentes Personales) ──
   const suggestOptimalDays = () => {
     const creditNeeded = Math.floor(stats.credit);
     if (creditNeeded <= 0) { showError('No hay días de crédito disponibles.'); return; }
@@ -1330,6 +1416,12 @@
       const k = `${m}-${d}`;
       const isVac = vacationDays.has(k);
       if (isVac) return 999;
+
+      // ── PRIORIDAD 0: Eventos Personales / Familiares marcados para este año ──
+      const ev = personalEvents[k];
+      if (ev && ev.priority !== false) {
+        return isWE ? 0 : 0.5;
+      }
 
       // ── PRIORIDAD 1: Convivencia de Transmisión (último fin de semana de octubre) ──
       // Es sagrada: Sábado y Domingo (S-D) y Viernes (L-V)
@@ -1424,8 +1516,9 @@
     }
 
     const finalSet = new Set(chosen.map(x => x.key));
+    const evIncluded = chosen.filter(x => personalEvents[x.key] && personalEvents[x.key].priority !== false).length;
     setRequestedDays(finalSet);
-    notify(`🎯 Sugeridos ${finalSet.size} días óptimos con tu estrategia: ${countSD} fines de semana (Convivencia y Verano) + ${countLV} L-V (Puentes de Verano y No Lectivos).`, 'success');
+    notify(`🎯 Sugeridos ${finalSet.size} días óptimos: ${countSD} S-D + ${countLV} L-V${evIncluded > 0 ? ` (incluyendo ${evIncluded} evento(s) personal(es))` : ' (Convivencia, Verano y No Lectivos)'}.`, 'success');
   };
 
   // ── Export ICS ──
@@ -1450,11 +1543,13 @@
 
   // ── Export CSV ──
   const exportCSV = () => {
-    const rows=['Dia,Mes,Tipo'];
-    sortedRequestedDays.forEach(({m,d}) => {
+    const rows=['Dia,Mes,Tipo,Evento'];
+    sortedRequestedDays.forEach(({m,d,key}) => {
       const mObj=dynamicMonths.find(x=>x.id===m);
       const dow=(mObj.startDay+d-1)%7;
-      rows.push(`${String(d).padStart(2,'0')},${mObj.name},${dow>=5?'S-D':'L-V'}`);
+      const ev = personalEvents[key];
+      const evText = ev ? `"${(ev.icon + ' ' + ev.name).replace(/"/g, '""')}"` : '';
+      rows.push(`${String(d).padStart(2,'0')},${mObj.name},${dow>=5?'S-D':'L-V'},${evText}`);
     });
     if (rows.length===1) { showError('No hay días pedidos para exportar.'); return; }
     const a=Object.assign(document.createElement('a'),{
@@ -1476,7 +1571,7 @@
       cba: calcByApp, api: appInterval, ss: shiftStart,
       mps: maqPerSlot, sh: shiftHours, cbd: calcRateByDur,
       req: [...requestedDays], pa: [...planA], pb: [...planB], pc: [...planC],
-      ex: [...exhaustedDays], nt: notes
+      ex: [...exhaustedDays], nt: notes, evb: eventsByYear
     };
     
     try {
@@ -1512,10 +1607,11 @@
   // ── Copy to clipboard ──
   const copyDaysToClipboard = () => {
     if (!sortedRequestedDays.length) { showError('No hay días pedidos.'); return; }
-    const txt = sortedRequestedDays.map(({m,d}) => {
+    const txt = sortedRequestedDays.map(({m,d,key}) => {
       const mObj=dynamicMonths.find(x=>x.id===m);
       const dow=(mObj.startDay+d-1)%7;
-      return `${String(d).padStart(2,'0')} ${mObj.name} (${dow>=5?'S-D':'L-V'})`;
+      const ev = personalEvents[key];
+      return `${String(d).padStart(2,'0')} ${mObj.name} (${dow>=5?'S-D':'L-V'})${ev ? ` — ${ev.icon} ${ev.name}` : ''}`;
     }).join('\n');
     
     const textToCopy = `Días crédito ${selectedYear}:\n${txt}`;
@@ -1612,6 +1708,11 @@
       const next = new Set(convivenciaDays);
       if (next.has(dateKey)) next.delete(dateKey); else next.add(dateKey);
       setCustomConvDays(next);
+      return;
+    }
+
+    if (clickMode === 'evento') {
+      openEventModalForDate(monthId, day, selectedYear);
       return;
     }
 
@@ -1736,6 +1837,7 @@
       const todayR = new Date();
       const isToday = selectedYear===todayR.getFullYear() && monthData.id===todayR.getMonth()+1 && day===todayR.getDate();
       const hasNote = notes && !!notes[dateKey];
+      const eventObj = personalEvents[dateKey] || null;
       const isPlan = isPA || isPB || isPC;
       const isPuente  = highDemandDays.has(dateKey) && !isWeekend;
 
@@ -1757,6 +1859,7 @@
       let extraRings = '';
       if (isConvivencia && !isReq && !isOff && !isVac) extraRings += ' ring-2 ring-inset ring-purple-500';
       if (isNoLectivo && !isReq && !isOff && !isVac)   extraRings += ' ring-2 ring-inset ring-cyan-500';
+      if (eventObj && !isReq && !isOff && !isVac)      extraRings += ' ring-2 ring-inset ring-pink-500';
       if (isJanSynced)                                 extraRings += ' ring-2 ring-inset ring-emerald-400';
 
       cells.push(
@@ -1768,6 +1871,7 @@
                quota:isOff||isVac?null:quota, isOff, isVac, isReq, isPuente,
                isConvivencia, isNoLectivo, isPersonalBridge, isLongWeek, holiday:holidayName,
                planType:isPA?'A':isPB?'B':isPC?'C':null,
+               eventObj,
                note:hasNote?notes[dateKey]:null})}
              onMouseLeave={()=>setTooltip(null)}
              className={cls + extraRings}>
@@ -1801,9 +1905,17 @@
               {isPA && <span className="text-[7px] md:text-[8px] bg-yellow-400 text-yellow-900 font-black px-0.5 rounded hidden sm:inline">PLA</span>}
               {isPB && <span className="text-[7px] md:text-[8px] bg-orange-400 text-orange-900 font-black px-0.5 rounded hidden sm:inline">PLB</span>}
               {isPC && <span className="text-[7px] md:text-[8px] bg-slate-400 text-white font-black px-0.5 rounded hidden sm:inline">PLC</span>}
+              {eventObj && <span className="text-[7px] md:text-[8px] bg-pink-600 text-white font-black px-0.5 rounded" title={eventObj.name}>{eventObj.icon}</span>}
             </div>
             {hasNote && <span className="absolute bottom-0.5 left-0.5 w-1.5 h-1.5 bg-purple-500 rounded-full z-20"/>}
           </div>
+          {eventObj && (
+            <div className={`text-[7px] md:text-[8px] font-black truncate leading-tight mt-0.5 px-0.5 rounded ${
+              isOff || isVac ? 'text-pink-200 bg-pink-950/60' : isReq ? 'text-white bg-pink-600/80' : 'text-pink-800 bg-pink-100/90 border border-pink-200'
+            }`} title={`${eventObj.icon} ${eventObj.name}`}>
+              {eventObj.name}
+            </div>
+          )}
           {holidayName && (
             <div className={`text-[7px] md:text-[8px] font-black truncate leading-tight mt-0.5 px-0.5 rounded ${
               isOff || isVac ? 'text-yellow-300 bg-black/30' : isReq ? 'text-white bg-green-700/60' : 'text-red-700 bg-red-100/80'
@@ -1838,8 +1950,8 @@
 
     return (
       <div key={monthData.id}
-           className={`bg-white border border-slate-300 rounded-xl overflow-hidden shadow-sm flex flex-col ${monthData.id===1 && clickMode!=='sync_enero' && clickMode!=='editar_lib' && clickMode!=='no_lectivo' ? 'opacity-85' : ''} ${monthData.id===1 && clickMode==='sync_enero' ? 'ring-4 ring-emerald-500 shadow-lg' : ''} ${clickMode==='no_lectivo' ? 'ring-2 ring-cyan-400' : ''}`}>
-        <div className={`text-white font-black text-center uppercase tracking-widest py-1 text-[10px] md:text-xs flex items-center justify-center gap-1 ${monthData.id===1 ? (clickMode==='sync_enero'?'bg-emerald-700':clickMode==='no_lectivo'?'bg-cyan-700':'bg-slate-600') : (clickMode==='no_lectivo'?'bg-cyan-800':'bg-slate-800')}`}>
+           className={`bg-white border border-slate-300 rounded-xl overflow-hidden shadow-sm flex flex-col ${monthData.id===1 && clickMode!=='sync_enero' && clickMode!=='editar_lib' && clickMode!=='no_lectivo' && clickMode!=='evento' ? 'opacity-85' : ''} ${monthData.id===1 && clickMode==='sync_enero' ? 'ring-4 ring-emerald-500 shadow-lg' : ''} ${clickMode==='no_lectivo' ? 'ring-2 ring-cyan-400' : ''} ${clickMode==='evento' ? 'ring-2 ring-pink-400' : ''}`}>
+        <div className={`text-white font-black text-center uppercase tracking-widest py-1 text-[10px] md:text-xs flex items-center justify-center gap-1 ${monthData.id===1 ? (clickMode==='sync_enero'?'bg-emerald-700':clickMode==='no_lectivo'?'bg-cyan-700':clickMode==='evento'?'bg-pink-700':'bg-slate-600') : (clickMode==='no_lectivo'?'bg-cyan-800':clickMode==='evento'?'bg-pink-800':'bg-slate-800')}`}>
           {monthData.name} <span className="opacity-70 font-medium ml-1">{selectedYear}</span>
           {monthData.id===1 && clickMode==='sync_enero' && <span className="ml-1 bg-white text-emerald-800 text-[8px] font-black px-1.5 rounded-full animate-pulse">HAZ CLIC EN TUS LIB</span>}
           {monthData.id===1 && selectedYear===2027 && <span className="ml-1 bg-cyan-500/90 text-white text-[8px] font-black px-1.5 rounded-full">🎒 Sin cole 1-10 Ene (Vuelven L11)</span>}
@@ -1874,18 +1986,51 @@
             const monthObj = dynamicMonths.find(x => x.id === m);
             const dow = (monthObj.startDay + d - 1) % 7;
             const isLV = dow < 5;
+            const ev = personalEvents[key];
             return (
-              <li key={key} className={`flex justify-between items-center bg-white px-2 md:px-2.5 py-1 md:py-1.5 rounded-lg border shadow-sm ${isPA?'border-yellow-300':isPB?'border-orange-300':'border-slate-300'}`}>
-                <span className="tracking-wide opacity-90">{idx+1}. {String(d).padStart(2,'0')} {monthObj.name.substring(0,3).toUpperCase()}</span>
-                <div className="flex gap-2 items-center">
-                  <span className={`text-[8px] md:text-[10px] px-1 md:px-1.5 py-0.5 rounded uppercase ${isLV ? 'bg-slate-100 text-slate-500' : 'bg-slate-100 text-slate-500'}`}>{isLV ? 'L-V' : 'S-D'}</span>
+              <li key={key} className={`flex flex-col gap-0.5 bg-white px-2 md:px-2.5 py-1 md:py-1.5 rounded-lg border shadow-sm ${isPA?'border-yellow-300':isPB?'border-orange-300':'border-slate-300'}`}>
+                <div className="flex justify-between items-center">
+                  <span className="tracking-wide opacity-90">{idx+1}. {String(d).padStart(2,'0')} {monthObj.name.substring(0,3).toUpperCase()}</span>
+                  <div className="flex gap-2 items-center">
+                    <span className={`text-[8px] md:text-[10px] px-1 md:px-1.5 py-0.5 rounded uppercase ${isLV ? 'bg-slate-100 text-slate-500' : 'bg-slate-100 text-slate-500'}`}>{isLV ? 'L-V' : 'S-D'}</span>
+                  </div>
                 </div>
+                {ev && (
+                  <span className="text-[9px] font-bold text-pink-700 bg-pink-50 border border-pink-200 rounded px-1.5 py-0.5 truncate" title={ev.name}>
+                    {ev.icon} {ev.name}
+                  </span>
+                )}
               </li>
             );
           })}
         </ul>
       </div>
     );
+  };
+
+  const quickRequestEventDay = (ev) => {
+    const dateKey = ev.key;
+    if (ev.m === 1) { showError('Enero está bloqueado para peticiones de crédito.'); return; }
+    if (baseOffDays.has(dateKey) || vacationDays.has(dateKey)) { notify('Ese día ya lo libras.', 'info'); return; }
+    if (requestedDays.has(dateKey)) { notify('Ese día ya está pedido.', 'info'); return; }
+    if (exhaustedDays.has(dateKey)) { showError('Ese día está marcado como agotado.'); return; }
+    const quota = getRemainingQuota(ev.m, ev.d, ev.isWE);
+    if (quota <= 0) { showError(`Cupo agotado en el turno ${currentTurn}.`); return; }
+    if (ev.isWE && reqStats.usedLV < Math.floor(stats.obligatoryLV)) {
+      showError(`Primero debes pedir ${Math.floor(stats.obligatoryLV)} días L-V (o añádelo a Plan A mientras tanto).`);
+      return;
+    }
+    if (reqStats.total >= Math.floor(stats.credit)) {
+      showError(`Crédito completo (${Math.floor(stats.credit)} días) ya usado.`);
+      return;
+    }
+    pushHistory();
+    const n = new Set(requestedDays); n.add(dateKey);
+    setRequestedDays(n);
+    if (planA.has(dateKey)) { const a = new Set(planA); a.delete(dateKey); setPlanA(a); }
+    if (planB.has(dateKey)) { const b = new Set(planB); b.delete(dateKey); setPlanB(b); }
+    if (planC.has(dateKey)) { const c = new Set(planC); c.delete(dateKey); setPlanC(c); }
+    notify(`✅ Pedido ${ev.dateLabel} para «${ev.icon} ${ev.name}».`, 'success');
   };
 
   const target2026 = rmOutside2026 ? 215 : 216;
@@ -1897,6 +2042,7 @@
         <div className="fixed z-[9999] pointer-events-none" style={{left:tooltip.x+14,top:tooltip.y-12}}>
           <div className="bg-slate-900 text-white text-[11px] rounded-xl shadow-2xl p-3 min-w-[175px] border border-slate-700">
             <div className="font-black text-xs mb-1">{tooltip.dow} {tooltip.day} {tooltip.monthName}</div>
+            {tooltip.eventObj && <div className="text-pink-300 font-black mb-1 bg-pink-950/60 px-1.5 py-0.5 rounded border border-pink-700/60">{tooltip.eventObj.icon} {tooltip.eventObj.name}</div>}
             {tooltip.holiday && <div className="text-yellow-400 font-bold mb-0.5">🎉 {tooltip.holiday}</div>}
             {tooltip.isOff && <div className="text-slate-400">🔵 Día LIB (Descanso)</div>}
             {tooltip.isVac && <div className="text-yellow-300">🏖️ Vacaciones</div>}
@@ -2082,6 +2228,138 @@
           </div>
         </div>
       )}
+      {eventModal && (() => {
+        const emMaxDays = new Date(eventModal.year, eventModal.month, 0).getDate();
+        const emSafeDay = Math.min(eventModal.day, emMaxDays);
+        const emDowIdx = (new Date(eventModal.year, eventModal.month - 1, emSafeDay).getDay() + 6) % 7;
+        const emDowName = ['Lunes','Martes','Miércoles','Jueves','Viernes','Sábado','Domingo'][emDowIdx];
+        const emKey = `${eventModal.month}-${emSafeDay}`;
+        const emSameYear = eventModal.year === selectedYear;
+        const emStatusText = emSameYear
+          ? (vacationDays.has(emKey) ? '🏖️ Vacaciones' : baseOffDays.has(emKey) ? '🟢 Ya libras (LIB)' : requestedDays.has(emKey) ? '✅ Ya pedido' : '🔴 Día laborable (necesita crédito si no libras)')
+          : `Se guardará en el año ${eventModal.year}`;
+        const iconChoices = [
+          { icon: '💍', label: 'Boda' },
+          { icon: '⛪', label: 'Comunión' },
+          { icon: '🎂', label: 'Cumple' },
+          { icon: '👶', label: 'Bautizo' },
+          { icon: '✈️', label: 'Viaje' },
+          { icon: '🎓', label: 'Cole/Acto' },
+          { icon: '🏥', label: 'Médico' },
+          { icon: '🎉', label: 'Otro' }
+        ];
+        const handleSaveEv = () => {
+          const cleanName = eventModal.name.trim();
+          if (!cleanName) { showError('Escribe un nombre para el evento (ej: Boda de Marcos y Teresa).'); return; }
+          savePersonalEvent(eventModal.year, eventModal.month, emSafeDay, {
+            name: cleanName,
+            icon: eventModal.icon,
+            priority: eventModal.priority
+          }, eventModal.origYear, eventModal.origKey);
+          if (eventModal.year !== selectedYear) {
+            notify(`🎉 Evento «${cleanName}» guardado en ${eventModal.year}.`, 'success');
+          } else {
+            notify(`🎉 Evento «${cleanName}» guardado el ${emSafeDay} de ${MONTH_NAMES[eventModal.month-1]}.`, 'success');
+          }
+          setEventModal(null);
+        };
+        return (
+          <div className="fixed inset-0 z-[9998] flex items-center justify-center p-3" style={{background:'rgba(0,0,0,0.55)'}} onClick={()=>setEventModal(null)}>
+            <div className="bg-white rounded-2xl shadow-2xl p-5 w-full max-w-md border border-pink-200" onClick={e=>e.stopPropagation()}>
+              <div className="flex justify-between items-center mb-3 pb-2 border-b border-slate-200">
+                <h3 className="font-black text-slate-900 text-base flex items-center gap-2">
+                  <span>{eventModal.icon}</span> {eventModal.origKey ? 'Editar Evento Importante' : 'Nuevo Evento Importante'}
+                </h3>
+                <button onClick={()=>setEventModal(null)} className="text-slate-400 hover:text-slate-700 font-black text-lg">✕</button>
+              </div>
+
+              <div className="space-y-3 text-xs">
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">Año</label>
+                    <select value={eventModal.year} onChange={e=>setEventModal({...eventModal, year: parseInt(e.target.value,10)})}
+                      className="w-full border border-slate-300 rounded-lg p-1.5 font-black text-slate-800 bg-slate-50">
+                      {[2026,2027,2028,2029,2030,2031].map(y=><option key={y} value={y}>{y}</option>)}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">Mes</label>
+                    <select value={eventModal.month} onChange={e=>setEventModal({...eventModal, month: parseInt(e.target.value,10)})}
+                      className="w-full border border-slate-300 rounded-lg p-1.5 font-black text-slate-800 bg-slate-50">
+                      {MONTH_NAMES.map((mn, i)=><option key={i+1} value={i+1}>{mn}</option>)}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">Día</label>
+                    <select value={emSafeDay} onChange={e=>setEventModal({...eventModal, day: parseInt(e.target.value,10)})}
+                      className="w-full border border-slate-300 rounded-lg p-1.5 font-black text-slate-800 bg-slate-50">
+                      {Array.from({length: emMaxDays}, (_, i) => i + 1).map(d=><option key={d} value={d}>{d}</option>)}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="bg-pink-50 border border-pink-200 rounded-xl px-3 py-2 flex flex-wrap justify-between items-center gap-1">
+                  <span className="font-black text-pink-900">{emDowName}, {emSafeDay} de {MONTH_NAMES[eventModal.month-1]} {eventModal.year}</span>
+                  <span className="text-[10px] font-bold text-pink-700">{emStatusText}</span>
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">Categoría / Icono</label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {iconChoices.map(ch => (
+                      <button key={ch.label} type="button"
+                        onClick={()=>setEventModal({...eventModal, icon: ch.icon})}
+                        className={`px-2 py-1 rounded-lg font-bold text-[11px] border transition-all ${eventModal.icon===ch.icon ? 'bg-pink-600 text-white border-pink-700 shadow-sm' : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-pink-50'}`}>
+                        {ch.icon} {ch.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">Nombre del Evento / Motivo</label>
+                  <input autoFocus type="text"
+                    value={eventModal.name}
+                    onChange={e=>setEventModal({...eventModal, name: e.target.value})}
+                    onKeyDown={e=>{ if (e.key === 'Enter') handleSaveEv(); }}
+                    placeholder="Ej: Boda de Marcos y Teresa, Comunión Francisco..."
+                    className="w-full border-2 border-pink-300 focus:border-pink-500 rounded-xl px-3 py-2 text-sm font-bold text-slate-800 outline-none"/>
+                </div>
+
+                <label className="flex items-center gap-2 cursor-pointer text-[11px] font-bold text-slate-700 bg-slate-50 p-2 rounded-lg border border-slate-200">
+                  <input type="checkbox" checked={eventModal.priority}
+                    onChange={e=>setEventModal({...eventModal, priority: e.target.checked})}
+                    className="accent-pink-600"/>
+                  <span>Priorizar este día al usar <b>«⚡ Sugerir Óptimo»</b></span>
+                </label>
+
+                <div className="flex gap-2 pt-1">
+                  <button type="button" onClick={handleSaveEv}
+                    className="flex-1 bg-pink-600 hover:bg-pink-700 text-white font-black py-2.5 rounded-xl text-sm shadow">
+                    Guardar Evento
+                  </button>
+                  <button type="button" onClick={()=>setEventModal(null)}
+                    className="px-4 bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold py-2.5 rounded-xl text-sm">
+                    Cancelar
+                  </button>
+                  {eventModal.origKey && (
+                    <button type="button"
+                      onClick={()=>{
+                        deletePersonalEvent(eventModal.origYear, eventModal.origKey);
+                        setEventModal(null);
+                        notify('🗑️ Evento eliminado.', 'info');
+                      }}
+                      className="bg-red-100 hover:bg-red-200 text-red-700 font-bold py-2.5 px-3 rounded-xl text-sm"
+                      title="Eliminar este evento">
+                      🗑
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
       <div className="max-w-[1500px] mx-auto bg-white rounded-xl md:rounded-2xl shadow-xl overflow-hidden border border-slate-200 flex flex-col relative">
 
         {isPreAccess && (
@@ -2813,12 +3091,20 @@
                     const monthObj = dynamicMonths.find(x => x.id === m);
                     const dow = (monthObj.startDay + d - 1) % 7;
                     const isLV = dow < 5;
+                    const ev = personalEvents[key];
                     return (
-                      <li key={key} className="flex justify-between items-center bg-white px-2 md:px-2.5 py-1 md:py-1.5 rounded-lg border border-emerald-200 shadow-sm">
-                        <span className="tracking-wide">{idx+1}. {String(d).padStart(2,'0')} {monthObj.name.substring(0,3).toUpperCase()}</span>
-                        <div className="flex gap-2 items-center">
-                          <span className={`text-[8px] md:text-[10px] px-1 md:px-1.5 py-0.5 rounded uppercase ${isLV ? 'bg-blue-100 text-blue-800' : 'bg-green-100 text-green-800'}`}>{isLV ? 'L-V' : 'S-D'}</span>
+                      <li key={key} className="flex flex-col gap-0.5 bg-white px-2 md:px-2.5 py-1 md:py-1.5 rounded-lg border border-emerald-200 shadow-sm">
+                        <div className="flex justify-between items-center">
+                          <span className="tracking-wide">{idx+1}. {String(d).padStart(2,'0')} {monthObj.name.substring(0,3).toUpperCase()}</span>
+                          <div className="flex gap-2 items-center">
+                            <span className={`text-[8px] md:text-[10px] px-1 md:px-1.5 py-0.5 rounded uppercase ${isLV ? 'bg-blue-100 text-blue-800' : 'bg-green-100 text-green-800'}`}>{isLV ? 'L-V' : 'S-D'}</span>
+                          </div>
                         </div>
+                        {ev && (
+                          <span className="text-[9px] font-bold text-pink-700 bg-pink-50 border border-pink-200 rounded px-1.5 py-0.5 truncate" title={ev.name}>
+                            {ev.icon} {ev.name}
+                          </span>
+                        )}
                       </li>
                     );
                   })}
@@ -2945,6 +3231,119 @@
                     </div>
                   ))}
                 </div>
+
+                {/* ── SUBSECCIÓN: EVENTOS PERSONALES / DÍAS IMPORTANTES DEL AÑO ── */}
+                <div className="mt-3 pt-3 border-t border-slate-200">
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h4 className="font-black text-xs text-pink-900 uppercase flex items-center gap-1.5">
+                        🎉 Eventos Personales {selectedYear} ({sortedPersonalEvents.length})
+                      </h4>
+                      <span className="text-[10px] text-slate-500 font-medium">
+                        Ponle nombre a tus bodas, comuniones, viajes o citas importantes para saber por qué necesitas cada día.
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {Object.entries(eventsByYear).filter(([yr, mp]) => Number(yr) !== selectedYear && mp && Object.keys(mp).length > 0).map(([yr, mp]) => (
+                        <button key={yr} onClick={() => handleYearChange(Number(yr))}
+                          className="text-[10px] font-bold bg-pink-50 hover:bg-pink-100 text-pink-700 border border-pink-200 px-2 py-1 rounded-lg">
+                          {yr}: {Object.keys(mp).length} ev.
+                        </button>
+                      ))}
+                      <button
+                        onClick={() => setClickMode(clickMode === 'evento' ? 'pedir' : 'evento')}
+                        className={`px-2.5 py-1 rounded-lg font-black text-[10px] border transition-all ${clickMode === 'evento' ? 'bg-pink-600 text-white border-pink-700 ring-2 ring-pink-300 animate-pulse' : 'bg-pink-50 text-pink-800 border-pink-300 hover:bg-pink-100'}`}>
+                        ✏️ {clickMode === 'evento' ? 'Haz clic en el calendario...' : 'Marcar en Calendario'}
+                      </button>
+                      <button
+                        onClick={() => openEventModalForDate(6, 4, selectedYear)}
+                        className="px-2.5 py-1 rounded-lg font-black text-[10px] bg-pink-600 hover:bg-pink-700 text-white shadow-sm flex items-center gap-1">
+                        ➕ Añadir Evento
+                      </button>
+                    </div>
+                  </div>
+
+                  {sortedPersonalEvents.length === 0 ? (
+                    <div className="bg-pink-50/50 border border-dashed border-pink-300 rounded-xl p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="text-pink-900/80 font-medium text-[11px]">
+                        Aún no tienes eventos guardados en <b>{selectedYear}</b> (ej: <i>Boda Marcos y Teresa — 4 Junio</i>, <i>Comunión Francisco — 22 Mayo</i>).
+                      </span>
+                      <button
+                        onClick={() => openEventModalForDate(6, 4, selectedYear)}
+                        className="bg-pink-600 hover:bg-pink-700 text-white font-black text-[10px] px-3 py-1.5 rounded-lg shadow-sm">
+                        ➕ Añadir primer evento
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2">
+                      {sortedPersonalEvents.map(ev => (
+                        <div key={ev.key}
+                             onClick={() => setMobileMonth(ev.m)}
+                             className={`p-2 rounded-xl border flex flex-col justify-between gap-1.5 cursor-pointer transition-all ${
+                               ev.status === 'LIB' || ev.status === 'VAC' || ev.status === 'PEDIDO'
+                                 ? 'bg-emerald-50/70 border-emerald-300'
+                                 : ev.status === 'PLAN'
+                                   ? 'bg-amber-50/70 border-amber-300'
+                                   : 'bg-pink-50/60 border-pink-300'
+                             }`}>
+                          <div className="flex items-start justify-between gap-1.5">
+                            <div className="min-w-0">
+                              <div className="font-black text-[11px] text-slate-900 truncate" title={ev.name}>
+                                {ev.icon} {ev.name}
+                              </div>
+                              <div className="text-[10px] font-bold text-slate-600">
+                                {ev.dateLabel} {selectedYear} {ev.isWE ? '(S-D)' : '(L-V)'}
+                              </div>
+                            </div>
+                            <span className={`shrink-0 font-black px-1.5 py-0.5 rounded text-[9px] ${
+                              ev.status === 'LIB' ? 'bg-slate-800 text-white' :
+                              ev.status === 'VAC' ? 'bg-yellow-300 text-yellow-900' :
+                              ev.status === 'PEDIDO' ? 'bg-green-500 text-white' :
+                              ev.status === 'PLAN' ? 'bg-amber-200 text-amber-900' :
+                              ev.status === 'AGOTADO' ? 'bg-red-200 text-red-900' :
+                              'bg-red-100 text-red-700'
+                            }`}>
+                              {ev.status === 'LIB' ? '🟢 LIB' :
+                               ev.status === 'VAC' ? '🏖️ VAC' :
+                               ev.status === 'PEDIDO' ? '✅ PED' :
+                               ev.status === 'PLAN' ? '📌 PLAN' :
+                               ev.status === 'AGOTADO' ? '❌ AGOT' : '🔴 TRAB'}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-1 pt-1 border-t border-slate-200/70" onClick={e => e.stopPropagation()}>
+                            <div className="flex items-center gap-1">
+                              {ev.canQuickRequest && (
+                                <button
+                                  onClick={() => quickRequestEventDay(ev)}
+                                  className="text-[9px] font-black bg-green-600 hover:bg-green-700 text-white px-2 py-0.5 rounded shadow-sm"
+                                  title="Pedir crédito para este día">
+                                  + Pedir
+                                </button>
+                              )}
+                              {ev.status === 'TRAB' && ev.m !== 1 && ev.quota === 0 && (
+                                <span className="text-[9px] font-bold text-red-600">Sin cupo T{currentTurn}</span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1 ml-auto">
+                              <button
+                                onClick={() => openEventModalForDate(ev.m, ev.d, selectedYear)}
+                                className="text-[9px] bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 px-1.5 py-0.5 rounded font-bold"
+                                title="Editar evento">
+                                ✏️
+                              </button>
+                              <button
+                                onClick={() => { deletePersonalEvent(selectedYear, ev.key); notify('🗑️ Evento eliminado.', 'info'); }}
+                                className="text-[9px] bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 px-1.5 py-0.5 rounded font-bold"
+                                title="Eliminar evento">
+                                🗑️
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
             )}
 
@@ -2968,10 +3367,26 @@
                <button onClick={()=>setClickMode(clickMode==='convivencia'?'pedir':'convivencia')} className={`flex-1 min-w-[95px] px-2 py-2 rounded-xl font-black text-[11px] flex flex-col justify-center items-center gap-0.5 transition-all ${clickMode==='convivencia' ? 'bg-purple-600 text-white shadow-md ring-2 ring-purple-300 scale-[1.02]' : 'bg-purple-50 text-purple-800 hover:bg-purple-100'}`}>
                   <span className="text-sm leading-none">🤝</span> Fechas Conviv. {customConvDays.size > 0 ? `(${customConvDays.size})` : ''}
                </button>
+               <button onClick={()=>setClickMode(clickMode==='evento'?'pedir':'evento')} className={`flex-1 min-w-[95px] px-2 py-2 rounded-xl font-black text-[11px] flex flex-col justify-center items-center gap-0.5 transition-all ${clickMode==='evento' ? 'bg-pink-600 text-white shadow-md ring-2 ring-pink-300 scale-[1.02]' : 'bg-pink-50 text-pink-800 hover:bg-pink-100'}`}>
+                  <span className="text-sm leading-none">🎉</span> Eventos {sortedPersonalEvents.length > 0 ? `(${sortedPersonalEvents.length})` : ''}
+               </button>
                <button onClick={()=>setClickMode('agotar')} className={`flex-1 min-w-[80px] px-2 py-2 rounded-xl font-black text-[11px] flex flex-col justify-center items-center gap-0.5 transition-all ${clickMode==='agotar' ? 'bg-red-500 text-white shadow-md ring-2 ring-red-300 scale-[1.02]' : 'bg-slate-100 text-slate-600 hover:bg-red-50'}`}>
                   <XCircle size={15} /> Agotar
                </button>
             </div>
+
+            {clickMode === 'evento' && (
+              <div className="mb-3 bg-pink-900 text-pink-50 p-3 rounded-xl border-2 border-pink-400 shadow-md flex flex-wrap items-center justify-between gap-2 text-xs no-print">
+                <div>
+                  <strong className="text-white block">🎉 Modo Eventos Personales ({selectedYear}) — Ponle nombre a tus días importantes:</strong>
+                  <span>Haz clic en <b>cualquier día</b> del calendario (aunque sea LIB, VAC o Enero) para añadir o editar un evento (ej: <i>Boda Marcos y Teresa</i>, <i>Comunión Francisco</i>...).</span>
+                </div>
+                <div className="flex gap-2 shrink-0">
+                  <button onClick={() => openEventModalForDate(6, 4, selectedYear)} className="bg-pink-700 hover:bg-pink-600 text-white font-bold px-2.5 py-1 rounded-lg border border-pink-400 text-[11px]">➕ Nuevo por fecha</button>
+                  <button onClick={() => setClickMode('pedir')} className="bg-white text-pink-950 font-black px-3 py-1 rounded-lg text-[11px]">✓ Listo</button>
+                </div>
+              </div>
+            )}
 
             {clickMode === 'convivencia' && (
               <div className="mb-3 bg-purple-900 text-purple-50 p-3 rounded-xl border-2 border-purple-400 shadow-md flex flex-col gap-2 text-xs no-print">
@@ -3025,6 +3440,7 @@
               <div className="flex items-center gap-1"><div className="w-2.5 h-2.5 rounded bg-cyan-500" />🎒 No Lectivo (Cole)</div>
               <div className="flex items-center gap-1"><div className="w-2.5 h-2.5 rounded bg-teal-600" />🌉 Puente Personal (4d con tu finde LIB)</div>
               <div className="flex items-center gap-1"><div className="w-2.5 h-2.5 rounded bg-purple-600" />🤝 Convivencia</div>
+              <div className="flex items-center gap-1"><div className="w-2.5 h-2.5 rounded bg-pink-600" />🎉 Evento Personal</div>
               <div className="flex items-center gap-1"><div className="w-2.5 h-2.5 rounded bg-yellow-100 border-2 border-dashed border-yellow-500" />Pl. A</div>
               <div className="flex items-center gap-1"><div className="w-2.5 h-2.5 rounded bg-orange-100 border-2 border-dashed border-orange-500" />Pl. B</div>
               <div className="flex items-center gap-1 text-red-600"><span className="text-xs">🎉</span>Festivo</div>
@@ -3071,6 +3487,9 @@
                </button>
                <button onClick={()=>setClickMode('convivencia')} className={`flex-1 flex flex-col items-center p-1 rounded-xl transition-all ${clickMode==='convivencia'?'bg-purple-100 text-purple-800 font-black scale-105':'text-slate-500 font-bold'}`}>
                   <span className="text-sm leading-none">🤝</span> <span className="text-[8px] mt-0.5">CONV</span>
+               </button>
+               <button onClick={()=>setClickMode('evento')} className={`flex-1 flex flex-col items-center p-1 rounded-xl transition-all ${clickMode==='evento'?'bg-pink-100 text-pink-800 font-black scale-105':'text-slate-500 font-bold'}`}>
+                  <span className="text-sm leading-none">🎉</span> <span className="text-[8px] mt-0.5">EVENTOS</span>
                </button>
                <button onClick={()=>setClickMode('agotar')} className={`flex-1 flex flex-col items-center p-1 rounded-xl transition-all ${clickMode==='agotar'?'bg-red-100 text-red-800 font-black scale-105':'text-slate-500 font-bold'}`}>
                   <XCircle size={16}/> <span className="text-[8px] mt-0.5">AGOTAR</span>
