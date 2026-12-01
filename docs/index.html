@@ -794,6 +794,19 @@
     return s;
   }, [isCustomDays, customVacDays, sumVac, winVac, selectedYear]);
 
+  const vacMonthBreakdown = useMemo(() => {
+    const counts = {};
+    vacationDays.forEach(k => {
+      if (baseOffDays.has(k)) return;
+      const m = parseInt(k.split('-')[0], 10);
+      counts[m] = (counts[m] || 0) + 1;
+    });
+    const shortM = ['Ene','Feb','Mar','Abr','May','Jun','Jul','Ago','Sep','Oct','Nov','Dic'];
+    return Object.entries(counts)
+      .map(([m, c]) => ({ m: Number(m), label: `${shortM[Number(m)-1]}: ${c}d`, count: c }))
+      .sort((a, b) => a.m - b.m);
+  }, [vacationDays, baseOffDays]);
+
   const handleSumVacChange = (newSum) => {
     setVacByYear(prev => ({
       ...prev,
@@ -1738,12 +1751,21 @@
     setLastClickKey(dateKey);
     
     if (clickMode === 'vacaciones') {
-      if (baseOffDays.has(dateKey)) {
-        showError('No puedes marcar vacaciones en un día de descanso por patrón (LIB).');
-        return;
-      }
       const cur = new Set(vacationDays);
-      if (cur.has(dateKey)) cur.delete(dateKey); else cur.add(dateKey);
+      if (cur.has(dateKey)) {
+        cur.delete(dateKey);
+      } else {
+        if (baseOffDays.has(dateKey)) {
+          showError('Ese día ya es LIB (descanso por patrón), no hace falta gastar un día de vacaciones en él.');
+          return;
+        }
+        cur.add(dateKey);
+        if (requestedDays.has(dateKey)) { const req = new Set(requestedDays); req.delete(dateKey); setRequestedDays(req); }
+        if (planA.has(dateKey)) { const a = new Set(planA); a.delete(dateKey); setPlanA(a); }
+        if (planB.has(dateKey)) { const b = new Set(planB); b.delete(dateKey); setPlanB(b); }
+        if (planC.has(dateKey)) { const c = new Set(planC); c.delete(dateKey); setPlanC(c); }
+        if (exhaustedDays.has(dateKey)) { const ex = new Set(exhaustedDays); ex.delete(dateKey); setExhaustedDays(ex); }
+      }
       setVacByYear(prev => ({
         ...prev,
         [selectedYear]: {
@@ -1799,9 +1821,11 @@
   const handleRightClick = (e, monthId, day) => {
     e.preventDefault();
     const dateKey = `${monthId}-${day}`;
-    if (monthId === 1) return;
-    if (baseOffDays.has(dateKey)||vacationDays.has(dateKey)) return;
-    if (e.shiftKey) { toggleExhausted(dateKey); return; }
+    if (e.shiftKey) {
+      if (monthId === 1 || baseOffDays.has(dateKey) || vacationDays.has(dateKey)) return;
+      toggleExhausted(dateKey);
+      return;
+    }
     setNoteModal({dateKey, text: notes[dateKey] || ''});
   };
 
@@ -1895,6 +1919,7 @@
             <div className="flex flex-wrap justify-end gap-0.5">
               {isToday && !isVac && !isOff && <span className="text-[7px] font-black text-blue-700 bg-blue-200 px-0.5 rounded hidden sm:inline">HOY</span>}
               {isVac  && <span className="text-[7px] md:text-[8px] font-black text-yellow-900 bg-yellow-400/60 px-0.5 rounded">VAC</span>}
+              {isOff  && isVac && <span className="text-[7px] md:text-[8px] bg-slate-800 text-slate-100 font-bold px-0.5 rounded" title="Descanso por patrón (LIB) dentro del periodo de vacaciones">LIB</span>}
               {isOff  && !isVac && <span className="text-[7px] md:text-[8px] text-slate-200 font-bold">LIB</span>}
               {isReq  && <span className="text-[7px] md:text-[8px] bg-white text-green-700 font-black px-0.5 rounded">PED</span>}
               {isConvivencia && <span className="text-[7px] md:text-[8px] bg-purple-600 text-white font-black px-0.5 rounded">CONV</span>}
@@ -1950,8 +1975,8 @@
 
     return (
       <div key={monthData.id}
-           className={`bg-white border border-slate-300 rounded-xl overflow-hidden shadow-sm flex flex-col ${monthData.id===1 && clickMode!=='sync_enero' && clickMode!=='editar_lib' && clickMode!=='no_lectivo' && clickMode!=='evento' ? 'opacity-85' : ''} ${monthData.id===1 && clickMode==='sync_enero' ? 'ring-4 ring-emerald-500 shadow-lg' : ''} ${clickMode==='no_lectivo' ? 'ring-2 ring-cyan-400' : ''} ${clickMode==='evento' ? 'ring-2 ring-pink-400' : ''}`}>
-        <div className={`text-white font-black text-center uppercase tracking-widest py-1 text-[10px] md:text-xs flex items-center justify-center gap-1 ${monthData.id===1 ? (clickMode==='sync_enero'?'bg-emerald-700':clickMode==='no_lectivo'?'bg-cyan-700':clickMode==='evento'?'bg-pink-700':'bg-slate-600') : (clickMode==='no_lectivo'?'bg-cyan-800':clickMode==='evento'?'bg-pink-800':'bg-slate-800')}`}>
+           className={`bg-white border border-slate-300 rounded-xl overflow-hidden shadow-sm flex flex-col ${monthData.id===1 && clickMode!=='sync_enero' && clickMode!=='editar_lib' && clickMode!=='no_lectivo' && clickMode!=='evento' && clickMode!=='vacaciones' ? 'opacity-85' : ''} ${monthData.id===1 && clickMode==='sync_enero' ? 'ring-4 ring-emerald-500 shadow-lg' : ''} ${clickMode==='no_lectivo' ? 'ring-2 ring-cyan-400' : ''} ${clickMode==='evento' ? 'ring-2 ring-pink-400' : ''} ${clickMode==='vacaciones' ? 'ring-2 ring-yellow-400' : ''}`}>
+        <div className={`text-white font-black text-center uppercase tracking-widest py-1 text-[10px] md:text-xs flex items-center justify-center gap-1 ${monthData.id===1 ? (clickMode==='sync_enero'?'bg-emerald-700':clickMode==='no_lectivo'?'bg-cyan-700':clickMode==='evento'?'bg-pink-700':clickMode==='vacaciones'?'bg-yellow-700':'bg-slate-600') : (clickMode==='no_lectivo'?'bg-cyan-800':clickMode==='evento'?'bg-pink-800':clickMode==='vacaciones'?'bg-yellow-700':'bg-slate-800')}`}>
           {monthData.name} <span className="opacity-70 font-medium ml-1">{selectedYear}</span>
           {monthData.id===1 && clickMode==='sync_enero' && <span className="ml-1 bg-white text-emerald-800 text-[8px] font-black px-1.5 rounded-full animate-pulse">HAZ CLIC EN TUS LIB</span>}
           {monthData.id===1 && selectedYear===2027 && <span className="ml-1 bg-cyan-500/90 text-white text-[8px] font-black px-1.5 rounded-full">🎒 Sin cole 1-10 Ene (Vuelven L11)</span>}
@@ -2763,10 +2788,19 @@
                   </div>
 
                   {isCustomDays ? (
-                    <div className="bg-purple-50 border border-purple-300 p-2 rounded-lg space-y-1">
+                    <div className="bg-purple-50 border border-purple-300 p-2 rounded-lg space-y-1.5">
                       <div className="text-[10px] text-purple-950 font-bold">
-                        Tienes vacaciones personalizadas por quincenas o días sueltos ({stats.vacDaysCount} jornadas netas).
+                        Tienes vacaciones personalizadas por quincenas o días sueltos ({stats.vacDaysCount} jornadas netas sin contar LIB).
                       </div>
+                      {vacMonthBreakdown.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {vacMonthBreakdown.map(item => (
+                            <span key={item.m} className="text-[9px] font-black bg-yellow-200 text-yellow-950 border border-yellow-400 px-1.5 py-0.5 rounded">
+                              {item.label}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                       <button
                         onClick={() => {
                           setVacByYear(prev => ({
@@ -3370,10 +3404,50 @@
                <button onClick={()=>setClickMode(clickMode==='evento'?'pedir':'evento')} className={`flex-1 min-w-[95px] px-2 py-2 rounded-xl font-black text-[11px] flex flex-col justify-center items-center gap-0.5 transition-all ${clickMode==='evento' ? 'bg-pink-600 text-white shadow-md ring-2 ring-pink-300 scale-[1.02]' : 'bg-pink-50 text-pink-800 hover:bg-pink-100'}`}>
                   <span className="text-sm leading-none">🎉</span> Eventos {sortedPersonalEvents.length > 0 ? `(${sortedPersonalEvents.length})` : ''}
                </button>
+               <button onClick={()=>setClickMode(clickMode==='vacaciones'?'pedir':'vacaciones')} className={`flex-1 min-w-[95px] px-2 py-2 rounded-xl font-black text-[11px] flex flex-col justify-center items-center gap-0.5 transition-all ${clickMode==='vacaciones' ? 'bg-yellow-500 text-yellow-950 shadow-md ring-2 ring-yellow-300 scale-[1.02]' : 'bg-yellow-50 text-yellow-900 hover:bg-yellow-100'}`}>
+                  <span className="text-sm leading-none">🏖️</span> Cambiar VAC ({stats.vacDaysCount}d)
+               </button>
                <button onClick={()=>setClickMode('agotar')} className={`flex-1 min-w-[80px] px-2 py-2 rounded-xl font-black text-[11px] flex flex-col justify-center items-center gap-0.5 transition-all ${clickMode==='agotar' ? 'bg-red-500 text-white shadow-md ring-2 ring-red-300 scale-[1.02]' : 'bg-slate-100 text-slate-600 hover:bg-red-50'}`}>
                   <XCircle size={15} /> Agotar
                </button>
             </div>
+
+            {clickMode === 'vacaciones' && (
+              <div className="mb-3 bg-yellow-900 text-yellow-50 p-3 rounded-xl border-2 border-yellow-400 shadow-md flex flex-col gap-2 text-xs no-print">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <strong className="text-white block">🏖️ Modo Cambio de Vacaciones ({selectedYear}) — Invierno / Verano por días sueltos:</strong>
+                    <span>Haz clic sobre cualquier día amarillo (<b>VAC</b>) que quieras quitar o ceder a un compañero (ej: 11, 12, 13, 19, 20 Ene) y luego haz clic en los nuevos días que te corresponden (ej: en Marzo) para marcarlos como <b>VAC</b>.</span>
+                  </div>
+                  <div className="flex gap-2 shrink-0">
+                    {isCustomDays && (
+                      <button
+                        onClick={() => {
+                          setVacByYear(prev => ({
+                            ...prev,
+                            [selectedYear]: { ...(prev[selectedYear] || {}), customDays: null }
+                          }));
+                          notify(`Restauradas vacaciones por período estándar para ${selectedYear}.`, 'info');
+                        }}
+                        className="bg-yellow-700 hover:bg-yellow-600 text-white font-bold px-2.5 py-1 rounded-lg border border-yellow-400 text-[11px]">
+                        🔄 Restaurar períodos
+                      </button>
+                    )}
+                    <button onClick={() => setClickMode('pedir')} className="bg-white text-yellow-950 font-black px-3 py-1 rounded-lg text-[11px]">✓ Listo</button>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-yellow-700/80 text-[11px]">
+                  <span className="font-black text-amber-200">Total VAC netas (sin LIB): {stats.vacDaysCount} días</span>
+                  <span className="text-yellow-300/80">|</span>
+                  {vacMonthBreakdown.map(item => (
+                    <span key={item.m} className="bg-yellow-800/90 border border-yellow-500/70 px-2 py-0.5 rounded font-bold text-yellow-100">
+                      {item.label}
+                    </span>
+                  ))}
+                  <span className="text-[10px] text-yellow-200/90 ml-auto">💡 Consejo: Clic derecho sobre cualquier día para anotar con qué compañero lo cambiaste.</span>
+                </div>
+              </div>
+            )}
 
             {clickMode === 'evento' && (
               <div className="mb-3 bg-pink-900 text-pink-50 p-3 rounded-xl border-2 border-pink-400 shadow-md flex flex-wrap items-center justify-between gap-2 text-xs no-print">
@@ -3490,6 +3564,9 @@
                </button>
                <button onClick={()=>setClickMode('evento')} className={`flex-1 flex flex-col items-center p-1 rounded-xl transition-all ${clickMode==='evento'?'bg-pink-100 text-pink-800 font-black scale-105':'text-slate-500 font-bold'}`}>
                   <span className="text-sm leading-none">🎉</span> <span className="text-[8px] mt-0.5">EVENTOS</span>
+               </button>
+               <button onClick={()=>setClickMode(clickMode==='vacaciones'?'pedir':'vacaciones')} className={`flex-1 flex flex-col items-center p-1 rounded-xl transition-all ${clickMode==='vacaciones'?'bg-yellow-200 text-yellow-950 font-black scale-105':'text-slate-500 font-bold'}`}>
+                  <span className="text-sm leading-none">🏖️</span> <span className="text-[8px] mt-0.5">VAC</span>
                </button>
                <button onClick={()=>setClickMode('agotar')} className={`flex-1 flex flex-col items-center p-1 rounded-xl transition-all ${clickMode==='agotar'?'bg-red-100 text-red-800 font-black scale-105':'text-slate-500 font-bold'}`}>
                   <XCircle size={16}/> <span className="text-[8px] mt-0.5">AGOTAR</span>
