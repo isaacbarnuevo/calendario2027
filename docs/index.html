@@ -794,19 +794,6 @@
     return s;
   }, [isCustomDays, customVacDays, sumVac, winVac, selectedYear]);
 
-  const vacMonthBreakdown = useMemo(() => {
-    const counts = {};
-    vacationDays.forEach(k => {
-      if (baseOffDays.has(k)) return;
-      const m = parseInt(k.split('-')[0], 10);
-      counts[m] = (counts[m] || 0) + 1;
-    });
-    const shortM = ['Ene','Feb','Mar','Abr','May','Jun','Jul','Ago','Sep','Oct','Nov','Dic'];
-    return Object.entries(counts)
-      .map(([m, c]) => ({ m: Number(m), label: `${shortM[Number(m)-1]}: ${c}d`, count: c }))
-      .sort((a, b) => a.m - b.m);
-  }, [vacationDays, baseOffDays]);
-
   const handleSumVacChange = (newSum) => {
     setVacByYear(prev => ({
       ...prev,
@@ -900,6 +887,19 @@
   const baseOffDays = useMemo(() => {
     return (useCustomOff && customOffDays.size > 0) ? customOffDays : patternOffDays;
   }, [useCustomOff, customOffDays, patternOffDays]);
+
+  const vacMonthBreakdown = useMemo(() => {
+    const counts = {};
+    vacationDays.forEach(k => {
+      if (baseOffDays.has(k)) return;
+      const m = parseInt(k.split('-')[0], 10);
+      counts[m] = (counts[m] || 0) + 1;
+    });
+    const shortM = ['Ene','Feb','Mar','Abr','May','Jun','Jul','Ago','Sep','Oct','Nov','Dic'];
+    return Object.entries(counts)
+      .map(([m, c]) => ({ m: Number(m), label: `${shortM[Number(m)-1]}: ${c}d`, count: c }))
+      .sort((a, b) => a.m - b.m);
+  }, [vacationDays, baseOffDays]);
 
   // ── Puentes Personales (J+V previos o L+M posteriores a tu finde LIB) y Semanas Largas (5 días L-V) ──
   const { personalBridgeDays, longWeekDays } = useMemo(() => {
